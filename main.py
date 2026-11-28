@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 from database import SessionLocal
 from models import Document
 from sqlalchemy import select
-from ai_service import analyze_document
+from ai_service import analyze_document, analyze_document_groq
+
+
 
 app = FastAPI(
     title="MedDocs AI API",
@@ -262,7 +264,9 @@ def process_document(document_id: str):
         # Step 2: Analyze document using Gemini
         try:
             ai_start = time.perf_counter()
-            ai_result = analyze_document(extracted_text)
+            #ai_result = analyze_document(extracted_text)  # (gemini)
+           # ai_result = analyze_document_ollama(extracted_text) #ollama local on this server
+            ai_result = analyze_document_groq(extracted_text)
 
             ai_duration = time.perf_counter() - ai_start
             print(f"Gemini processing time: {ai_duration:.2f} seconds") 
@@ -274,7 +278,12 @@ def process_document(document_id: str):
 
             db.commit()
 
-        except Exception:
+        except Exception as e:
+            import traceback
+
+            print("AI ERROR:", repr(e))
+            traceback.print_exc()   
+
             document.status = "ai_failed"
             db.commit()
 
