@@ -5,7 +5,7 @@ from sqlalchemy import String, Integer, DateTime
 from sqlalchemy import func
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy import String, Integer, DateTime, Text, Float
-
+from sqlalchemy.dialects.postgresql import JSONB
 from database import Base
 
 
@@ -55,17 +55,22 @@ class Document(Base):
     )
 
 
-document_type: Mapped[str | None] = mapped_column(
-    String(100),
-    nullable=True
-)
+    document_type: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True
+    )
 
-classification_confidence: Mapped[float | None] = mapped_column(
-    Float,
-    nullable=True
-)
+    classification_confidence: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True
+    )
 
-summary: Mapped[str | None] = mapped_column(
-    Text,
-    nullable=True
-)
+    summary: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True
+    )
+
+    extracted_data: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True
+    )

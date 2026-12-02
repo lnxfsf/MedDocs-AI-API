@@ -264,8 +264,8 @@ def process_document(document_id: str):
         # Step 2: Analyze document using Gemini
         try:
             ai_start = time.perf_counter()
-            #ai_result = analyze_document(extracted_text)  # (gemini)
-           # ai_result = analyze_document_ollama(extracted_text) #ollama local on this server
+            # ai_result = analyze_document(extracted_text)  # (gemini)
+            # ai_result = analyze_document_ollama(extracted_text) #ollama local on this server
             ai_result = analyze_document_groq(extracted_text)
 
             ai_duration = time.perf_counter() - ai_start
@@ -275,7 +275,8 @@ def process_document(document_id: str):
             document.classification_confidence = ai_result["classification_confidence"]
             document.summary = ai_result["summary"]
             document.status = "processed"
-
+            document.extracted_data = ai_result.get("extracted_data")
+            
             db.commit()
 
         except Exception as e:
