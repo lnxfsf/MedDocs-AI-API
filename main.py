@@ -1,15 +1,15 @@
 import time
 import fitz
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from pathlib import Path
 from uuid import uuid4
 from uuid import UUID
 from sqlalchemy.orm import Session
 from database import SessionLocal
 from models import Document
-from sqlalchemy import select
+from sqlalchemy import func, select, or_
 from ai_service import analyze_document, analyze_document_groq
-
+import os
 
 
 app = FastAPI(
@@ -36,6 +36,39 @@ def root():
 def health_check():
     return {"status": "healthy"}
 
+@app.delete("/documents/{document_id}")
+def delete_document(document_id: str):
+
+    db = SessionLocal()
+
+    try:
+        document = db.get(Document, document_id)
+
+        if document is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
+
+        file_path = document.file_path
+
+        db.delete(document)
+        db.commit()
+
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+
+        return {
+            "message": "Document deleted successfully",
+            "document_id": document_id
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
 
 
 @app.post("/documents/upload")
@@ -164,19 +197,54 @@ def extract_document_text(document_id: str):
 
 
 @app.get("/documents")
-def list_documents():
+def list_documents(
+    search: str | None = Query(default=None, max_length=100),
+    document_type: str | None = None,
+    status: str | None = None,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100)
+):  
 
     db = SessionLocal()
 
     try:
-        documents = db.scalars(
-            select(Document).order_by(
-                Document.created_at.desc()
+        query = select(Document)
+
+        # Search by filename
+        if search:
+            query = query.where(
+                Document.filename.ilike(f"%{search}%")
             )
+
+
+        # Filter by document type
+        if document_type:
+            query = query.where(
+                Document.document_type == document_type
+            )
+
+        # Filter by processing status
+        if status:
+            query = query.where(
+                Document.status == status
+            )
+
+
+        # Count matching documents before pagination
+        total = db.scalar(
+            select(func.count()).select_from(query.subquery())
+        )
+
+        documents = db.scalars(
+            query.order_by(Document.created_at.desc())
+            .offset(skip)
+            .limit(limit)
         ).all()
 
         return {
-            "total": len(documents),
+            "total": total,
+            "skip": skip,
+            "limit": limit,
             "documents": [
                 {
                     "id": doc.id,
@@ -184,7 +252,11 @@ def list_documents():
                     "size_bytes": doc.size_bytes,
                     "total_pages": doc.total_pages,
                     "status": doc.status,
-                    "created_at": doc.created_at
+                    "created_at": doc.created_at,
+                    "document_type": doc.document_type,
+                    "classification_confidence": doc.classification_confidence,
+                    "summary": doc.summary,
+                    "extracted_data": doc.extracted_data
                 }
                 for doc in documents
             ]
@@ -193,6 +265,36 @@ def list_documents():
     finally:
         db.close()
 
+
+@app.get("/documents/{document_id}")
+def get_document(document_id: str):
+
+    db = SessionLocal()
+
+    try:
+        document = db.get(Document, document_id)
+
+        if document is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
+
+        return {
+            "id": document.id,
+            "filename": document.filename,
+            "size_bytes": document.size_bytes,
+            "total_pages": document.total_pages,
+            "status": document.status,
+            "created_at": document.created_at,
+            "document_type": document.document_type,
+            "classification_confidence": document.classification_confidence,
+            "summary": document.summary,
+            "extracted_data": document.extracted_data
+        }
+
+    finally:
+        db.close()
 
 
 @app.post("/documents/{document_id}/process")
@@ -276,7 +378,7 @@ def process_document(document_id: str):
             document.summary = ai_result["summary"]
             document.status = "processed"
             document.extracted_data = ai_result.get("extracted_data")
-            
+
             db.commit()
 
         except Exception as e:
