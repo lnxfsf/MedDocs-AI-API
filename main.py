@@ -12,6 +12,7 @@ from sqlalchemy import func, select, or_
 from ai_service import analyze_document, analyze_document_groq
 import os
 from fastapi.security import OAuth2PasswordRequestForm
+from fastapi.middleware.cors import CORSMiddleware
 
 from schemas import UserRegister, Token
 from auth import get_current_user, hash_password, verify_password, create_access_token
@@ -22,6 +23,19 @@ app = FastAPI(
     description="Intelligent Medical Document Management",
     version="1.0.0"
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -89,7 +103,12 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
     finally:
         db.close()
 
-
+@app.get("/auth/me")
+def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "id": current_user.id,
+        "email": current_user.email
+    }
 
 @app.get("/")
 def root():
