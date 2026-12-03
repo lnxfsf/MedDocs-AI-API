@@ -1,15 +1,20 @@
 import time
+import uuid
 import fitz
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Depends, status
 from pathlib import Path
 from uuid import uuid4
 from uuid import UUID
 from sqlalchemy.orm import Session
 from database import SessionLocal
-from models import Document
+from models import Document, User
 from sqlalchemy import func, select, or_
 from ai_service import analyze_document, analyze_document_groq
 import os
+from fastapi.security import OAuth2PasswordRequestForm
+
+from schemas import UserRegister, Token
+from auth import get_current_user, hash_password, verify_password, create_access_token
 
 
 app = FastAPI(
@@ -22,6 +27,68 @@ UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+
+
+@app.post("/auth/register", status_code=201)
+def register(user_data: UserRegister):
+    db = SessionLocal()
+
+    try:
+        existing_user = db.scalar(
+            select(User).where(User.email == user_data.email.lower())
+        )
+
+        if existing_user:
+            raise HTTPException(
+                status_code=409,
+                detail="Email is already registered"
+            )
+
+        new_user = User(
+            id=str(uuid.uuid4()),
+            email=user_data.email.lower(),
+            hashed_password=hash_password(user_data.password)
+        )
+
+        db.add(new_user)
+        db.commit()
+
+        return {"message": "User registered successfully"}
+
+    finally:
+        db.close()
+
+
+@app.post("/auth/login", response_model=Token)
+def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    db = SessionLocal()
+
+    try:
+        user = db.scalar(
+            select(User).where(
+                User.email == form_data.username.lower()
+            )
+        )
+    
+        if not user or not verify_password(
+            form_data.password,
+            user.hashed_password
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid email or password"
+            )
+
+        access_token = create_access_token(user.id)
+
+        return {
+            "access_token": access_token,
+            "token_type": "bearer"
+        }
+
+    finally:
+        db.close()
+
 
 
 @app.get("/")
@@ -37,12 +104,17 @@ def health_check():
     return {"status": "healthy"}
 
 @app.delete("/documents/{document_id}")
-def delete_document(document_id: str):
+def delete_document(document_id: str, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
-        document = db.get(Document, document_id)
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == current_user.id
+            )
+        )
 
         if document is None:
             raise HTTPException(
@@ -72,7 +144,8 @@ def delete_document(document_id: str):
 
 
 @app.post("/documents/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...),
+                          current_user: User = Depends(get_current_user)):
 
     if Path(file.filename or "").suffix.lower() != ".pdf":
         raise HTTPException(
@@ -106,6 +179,7 @@ async def upload_document(file: UploadFile = File(...)):
     try:
         document = Document(
             id=document_id,
+            user_id=current_user.id, 
             filename=file.filename,
             file_path=str(file_path),
             size_bytes=len(content),
@@ -202,13 +276,16 @@ def list_documents(
     document_type: str | None = None,
     status: str | None = None,
     skip: int = Query(default=0, ge=0),
-    limit: int = Query(default=20, ge=1, le=100)
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: User = Depends(get_current_user)
 ):  
 
     db = SessionLocal()
 
     try:
-        query = select(Document)
+        query = select(Document).where(
+            Document.user_id == current_user.id
+        )   
 
         # Search by filename
         if search:
@@ -267,12 +344,17 @@ def list_documents(
 
 
 @app.get("/documents/{document_id}")
-def get_document(document_id: str):
+def get_document(document_id: str, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
-        document = db.get(Document, document_id)
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == current_user.id
+            )
+        )
 
         if document is None:
             raise HTTPException(
@@ -298,7 +380,7 @@ def get_document(document_id: str):
 
 
 @app.post("/documents/{document_id}/process")
-def process_document(document_id: str):
+def process_document(document_id: str, current_user: User = Depends(get_current_user)):
 
     try:
         document_id = str(UUID(document_id))
@@ -311,7 +393,12 @@ def process_document(document_id: str):
     db = SessionLocal()
 
     try:
-        document = db.get(Document, document_id)
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == current_user.id
+            )
+        )
 
         if document is None:
             raise HTTPException(
@@ -413,3 +500,7 @@ def process_document(document_id: str):
 
     finally:
         db.close()
+
+
+
+    

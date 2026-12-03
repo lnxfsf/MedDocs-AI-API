@@ -1,12 +1,51 @@
 
 from datetime import datetime
 
-from sqlalchemy import String, Integer, DateTime
-from sqlalchemy import func
-from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy import String, Integer, DateTime, Text, Float
+from sqlalchemy import (
+    String,
+    Integer,
+    DateTime,
+    Text,
+    Float,
+    ForeignKey,
+    func
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import JSONB
+
 from database import Base
+
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True
+    )
+
+    email: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        nullable=False,
+        index=True
+    )
+
+    hashed_password: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+    documents: Mapped[list["Document"]] = relationship(
+        back_populates="user"
+    )
+
 
 
 class Document(Base):
@@ -16,7 +55,17 @@ class Document(Base):
         String(36),
         primary_key=True
     )
+    
+    user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id"),
+        nullable=True
+    )
 
+    user: Mapped["User | None"] = relationship(
+        back_populates="documents"
+    )
+    
     filename: Mapped[str] = mapped_column(
         String(255),
         nullable=False
