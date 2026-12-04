@@ -7,7 +7,7 @@ from uuid import uuid4
 from uuid import UUID
 from sqlalchemy.orm import Session
 from database import SessionLocal
-from models import Document, User
+from models import Document, User, Activity
 from sqlalchemy import func, select, or_
 from ai_service import analyze_document, analyze_document_groq
 import os
@@ -16,7 +16,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from schemas import UserRegister, Token
 from auth import get_current_user, hash_password, verify_password, create_access_token
-
+from fastapi.responses import FileResponse
+from activity import log_activity
 
 app = FastAPI(
     title="MedDocs AI API",
@@ -162,6 +163,47 @@ def delete_document(document_id: str, current_user: User = Depends(get_current_u
         db.close()
 
 
+@app.get("/documents/{document_id}/file")
+def get_document_file(
+    document_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+
+    try:
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == current_user.id
+            )
+        )
+
+        if document is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
+
+        file_path = Path(document.file_path)
+
+        if not file_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail="PDF file not found"
+            )
+
+        return FileResponse(
+            path=file_path,
+            media_type="application/pdf",
+            filename=document.filename,
+            content_disposition_type="inline"
+        )
+
+    finally:
+        db.close()
+
+
+
 @app.post("/documents/upload")
 async def upload_document(file: UploadFile = File(...),
                           current_user: User = Depends(get_current_user)):
@@ -206,6 +248,19 @@ async def upload_document(file: UploadFile = File(...),
         )
 
         db.add(document)
+        # Execute INSERT for Document, but don't commit yet
+        db.flush()
+
+        log_activity(
+            db=db,
+            user_id=current_user.id,
+            category="documents",
+            action="upload",
+            description=f"{file.filename} uploaded",
+            document_id=document_id
+        )
+
+
         db.commit()
 
         return {
@@ -216,10 +271,12 @@ async def upload_document(file: UploadFile = File(...),
             "status": "uploaded"
         }
 
-    except Exception:
+    except Exception as e:
         db.rollback()
         file_path.unlink(missing_ok=True)
 
+        print(f"UPLOAD ERROR: {repr(e)}")   
+        
         raise HTTPException(
             status_code=500,
             detail="Could not save document metadata"
@@ -521,5 +578,48 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
         db.close()
 
 
+@app.get("/activities")
+def list_activities(
+    skip: int = 0,
+    limit: int = 20,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
 
+    try:
+        query = (
+            select(Activity)
+            .where(Activity.user_id == current_user.id)
+            .order_by(Activity.created_at.desc())
+        )
+
+        total = db.scalar(
+            select(func.count()).select_from(query.subquery())
+        )
+
+        activities = db.scalars(
+            query
+            .offset(skip)
+            .limit(limit)
+        ).all()
+
+        return {
+            "total": total,
+            "skip": skip,
+            "limit": limit,
+            "activities": [
+                {
+                    "id": activity.id,
+                    "category": activity.category,
+                    "action": activity.action,
+                    "description": activity.description,
+                    "document_id": activity.document_id,
+                    "created_at": activity.created_at
+                }
+                for activity in activities
+            ]
+        }
+
+    finally:
+        db.close()
     

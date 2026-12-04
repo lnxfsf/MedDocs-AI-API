@@ -46,6 +46,10 @@ class User(Base):
         back_populates="user"
     )
 
+    activities: Mapped[list["Activity"]] = relationship(
+        back_populates="user"
+    )
+
 
 
 class Document(Base):
@@ -122,4 +126,53 @@ class Document(Base):
     extracted_data: Mapped[dict | None] = mapped_column(
         JSONB,
         nullable=True
+    )
+
+
+
+class Activity(Base):
+    __tablename__ = "activities"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True
+    )
+
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id"),
+        nullable=False,
+        index=True
+    )
+
+    document_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("documents.id", ondelete="SET NULL"),
+        nullable=True
+    )
+
+    category: Mapped[str] = mapped_column(
+        String(50),
+        nullable=False
+    )
+
+    action: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False
+    )
+
+    description: Mapped[str] = mapped_column(
+        Text,
+        nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True
+    )
+
+    user: Mapped["User"] = relationship(
+        back_populates="activities"
     )
