@@ -19,6 +19,11 @@ from auth import get_current_user, hash_password, verify_password, create_access
 from fastapi.responses import FileResponse
 from activity import log_activity
 
+
+from pydantic import BaseModel, Field
+
+
+
 app = FastAPI(
     title="MedDocs AI API",
     description="Intelligent Medical Document Management",
@@ -36,7 +41,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
+class BulkDeleteRequest(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=100)
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -167,6 +173,76 @@ def delete_document(document_id: str, current_user: User = Depends(get_current_u
         return {
             "message": "Document deleted successfully",
             "document_id": document_id
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+
+@app.post("/documents/bulk-delete")
+def bulk_delete_documents(
+    request: BulkDeleteRequest,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+
+
+    try:
+        document_ids = list(set(request.document_ids))
+
+        documents = db.scalars(
+            select(Document).where(
+                Document.id.in_(document_ids),
+                Document.user_id == current_user.id
+            )
+        ).all()
+
+        # Require all requested documents to belong to the user
+        if len(documents) != len(document_ids):
+            raise HTTPException(
+                status_code=404,
+                detail="One or more documents were not found"
+            )
+
+        file_paths = []
+
+        for document in documents:
+            file_paths.append(document.file_path)
+
+            log_activity(
+                db=db,
+                user_id=current_user.id,
+                category="documents",
+                action="delete",
+                description=f"{document.filename} deleted",
+                document_id=document.id
+            )
+
+        # Insert activity records before deleting documents
+        db.flush()
+
+        for document in documents:
+            db.delete(document)
+
+        db.commit()
+
+        # Delete physical PDF files after successful DB commit
+        for file_path in file_paths:
+            if file_path and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except OSError as error:
+                    print(f"FILE DELETE ERROR: {error}")
+
+        return {
+            "message": "Documents deleted successfully",
+            "deleted_count": len(documents),
+            "document_ids": document_ids
         }
 
     except Exception:
