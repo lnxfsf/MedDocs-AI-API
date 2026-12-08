@@ -143,7 +143,21 @@ def delete_document(document_id: str, current_user: User = Depends(get_current_u
             )
 
         file_path = document.file_path
+        filename = document.filename
 
+        # Log deletion activity before deleting the document
+        log_activity(
+            db=db,
+            user_id=current_user.id,
+            category="documents",
+            action="delete",
+            description=f"{filename} deleted",
+            document_id=document.id
+        )
+
+        # Ensure activity is inserted before deleting the document
+        db.flush()
+        
         db.delete(document)
         db.commit()
 
@@ -353,7 +367,9 @@ def list_documents(
     status: str | None = None,
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    sort_by: str = "created_at",
+    order: str = "desc",
 ):  
 
     db = SessionLocal()
@@ -366,7 +382,7 @@ def list_documents(
         # Search by filename
         if search:
             query = query.where(
-                Document.filename.ilike(f"%{search}%")
+                Document.filename.ilike(f"%{search.strip()}%")
             )
 
 
@@ -388,9 +404,33 @@ def list_documents(
             select(func.count()).select_from(query.subquery())
         )
 
+        # Allowed sorting fields
+        sort_columns = {
+            "created_at": Document.created_at,
+            "filename": Document.filename,
+        }
+
+        if sort_by not in sort_columns:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid sort field"
+            )
+
+        if order not in ["asc", "desc"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid sort order"
+            )
+
+        sort_column = sort_columns[sort_by]
+
+        if order == "asc":
+            query = query.order_by(sort_column.asc())
+        else:
+            query = query.order_by(sort_column.desc())
+
         documents = db.scalars(
-            query.order_by(Document.created_at.desc())
-            .offset(skip)
+            query.offset(skip)
             .limit(limit)
         ).all()
 
@@ -491,6 +531,16 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
             )
 
         document.status = "processing"
+
+        log_activity(
+            db=db,
+            user_id=current_user.id,
+            category="processing",
+            action="started",
+            description=f"Processing started for {document.filename}",
+            document_id=document.id
+        )
+
         db.commit()
 
         start_time = time.perf_counter()
@@ -513,6 +563,16 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
 
         except Exception:
             document.status = "extraction_failed"
+
+            log_activity(
+                db=db,
+                user_id=current_user.id,
+                category="processing",
+                action="extraction_failed",
+                description=f"PDF text extraction failed for {document.filename}",
+                document_id=document.id
+            )
+
             db.commit()
 
             raise HTTPException(
@@ -542,6 +602,17 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
             document.status = "processed"
             document.extracted_data = ai_result.get("extracted_data")
 
+
+            log_activity(
+                db=db,
+                user_id=current_user.id,
+                category="ai",
+                action="completed",
+                description=f"AI analysis completed for {document.filename}",
+                document_id=document.id
+            )
+
+
             db.commit()
 
         except Exception as e:
@@ -551,6 +622,16 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
             traceback.print_exc()   
 
             document.status = "ai_failed"
+
+            log_activity(
+                db=db,
+                user_id=current_user.id,
+                category="ai",
+                action="failed",
+                description=f"AI analysis failed for {document.filename}",
+                document_id=document.id
+            )
+
             db.commit()
 
             raise HTTPException(
@@ -562,6 +643,16 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
         total_duration = time.perf_counter() - start_time
         print(f"Total processing time: {total_duration:.2f} seconds")
 
+        log_activity(
+            db=db,
+            user_id=current_user.id,
+            category="processing",
+            action="completed",
+            description=f"Processing completed for {document.filename}",
+            document_id=document.id
+        )
+
+        db.commit()
 
         return {
             "document_id": document.id,
