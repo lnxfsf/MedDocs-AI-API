@@ -18,10 +18,16 @@ from schemas import UserRegister, Token
 from auth import get_current_user, hash_password, verify_password, create_access_token
 from fastapi.responses import FileResponse
 from activity import log_activity
+from rag_service import index_document, delete_document_vectors, search_document_chunks
 
 
 from pydantic import BaseModel, Field
 
+from ai_service import (
+    analyze_document,
+    analyze_document_groq,
+    answer_question_groq,
+)
 
 
 app = FastAPI(
@@ -43,6 +49,10 @@ app.add_middleware(
 
 class BulkDeleteRequest(BaseModel):
     document_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -151,6 +161,11 @@ def delete_document(document_id: str, current_user: User = Depends(get_current_u
         file_path = document.file_path
         filename = document.filename
 
+        try:
+            delete_document_vectors(document_id=document.id, user_id=current_user.id)
+        except Exception as error:
+            print(f"QDRANT DELETE ERROR: {error!r}")
+
         # Log deletion activity before deleting the document
         log_activity(
             db=db,
@@ -213,6 +228,14 @@ def bulk_delete_documents(
 
         for document in documents:
             file_paths.append(document.file_path)
+
+            try:
+                delete_document_vectors(
+                    document_id=document.id,
+                    user_id=current_user.id,
+                )
+            except Exception as error:
+                print(f"QDRANT DELETE ERROR: {error!r}")
 
             log_activity(
                 db=db,
@@ -678,6 +701,36 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
             document.status = "processed"
             document.extracted_data = ai_result.get("extracted_data")
 
+            indexed_chunks = 0
+            rag_indexed = False
+            try:
+                indexed_chunks = index_document(
+                    document_id=document.id,
+                    user_id=current_user.id,
+                    filename=document.filename,
+                    document_type=document.document_type,
+                    extracted_text=extracted_text,
+                )
+                rag_indexed = indexed_chunks > 0
+                log_activity(
+                    db=db,
+                    user_id=current_user.id,
+                    category="rag",
+                    action="indexed",
+                    description=f"{indexed_chunks} text chunks indexed for {document.filename}",
+                    document_id=document.id,
+                )
+            except Exception as error:
+                print(f"RAG INDEX ERROR: {error!r}")
+                log_activity(
+                    db=db,
+                    user_id=current_user.id,
+                    category="rag",
+                    action="index_failed",
+                    description=f"RAG indexing failed for {document.filename}",
+                    document_id=document.id,
+                )
+
 
             log_activity(
                 db=db,
@@ -738,9 +791,71 @@ def process_document(document_id: str, current_user: User = Depends(get_current_
             "document_type": document.document_type,
             "classification_confidence": document.classification_confidence,
             "summary": document.summary,
-            "status": document.status
+            "status": document.status,
+            "rag_indexed": rag_indexed,
+            "indexed_chunks": indexed_chunks,
         }
 
+    finally:
+        db.close()
+
+
+@app.post("/documents/{document_id}/index")
+def reindex_document(document_id: str, current_user: User = Depends(get_current_user)):
+    try:
+        document_id = str(UUID(document_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid document ID")
+
+    db = SessionLocal()
+    try:
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.user_id == current_user.id,
+            )
+        )
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if not document.extracted_text:
+            raise HTTPException(status_code=409, detail="Document has no extracted text")
+
+        try:
+            indexed_chunks = index_document(
+                document_id=document.id,
+                user_id=current_user.id,
+                filename=document.filename,
+                document_type=document.document_type,
+                extracted_text=document.extracted_text,
+            )
+        except Exception as error:
+            print(f"RAG INDEX ERROR: {error!r}")
+            log_activity(
+                db=db,
+                user_id=current_user.id,
+                category="rag",
+                action="index_failed",
+                description=f"RAG indexing failed for {document.filename}",
+                document_id=document.id,
+            )
+            db.commit()
+            raise HTTPException(status_code=503, detail="Document indexing failed")
+
+        log_activity(
+            db=db,
+            user_id=current_user.id,
+            category="rag",
+            action="indexed",
+            description=f"{indexed_chunks} text chunks indexed for {document.filename}",
+            document_id=document.id,
+        )
+        db.commit()
+        return {
+            "document_id": document.id,
+            "filename": document.filename,
+            "indexed_chunks": indexed_chunks,
+            "rag_indexed": indexed_chunks > 0,
+        }
     finally:
         db.close()
 
@@ -790,3 +905,67 @@ def list_activities(
     finally:
         db.close()
     
+
+
+
+@app.post("/chat/ask")
+def ask_question(
+    request: ChatRequest,
+    current_user: User = Depends(get_current_user),
+):
+    question = request.question.strip()
+
+    if not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Question cannot be empty"
+        )
+
+    try:
+        # 1. Semantic search in Qdrant
+        chunks = search_document_chunks(
+            question=question,
+            user_id=str(current_user.id),
+            limit=5,
+        )
+
+        # 2. Generate answer using retrieved context
+        result = answer_question_groq(
+            question=question,
+            context_chunks=chunks,
+        )
+
+        # 3. Validate sources against retrieved chunks
+        valid_sources = []
+        seen_sources = set()
+
+        for chunk in chunks:
+            source = {
+                "filename": chunk["filename"],
+                "page_number": chunk["page_number"],
+                "document_id": chunk["document_id"],
+            }
+
+            key = (
+                source["document_id"],
+                source["page_number"],
+            )
+
+            if key not in seen_sources:
+                valid_sources.append(source)
+                seen_sources.add(key)
+
+        return {
+            "question": question,
+            "answer": result["answer"],
+            "sources": valid_sources,
+            "chunks_found": len(chunks),
+        }
+
+    except Exception as error:
+        print(f"Chat error: {error}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred while processing your question"
+        )
